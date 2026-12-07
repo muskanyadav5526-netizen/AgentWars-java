@@ -1,46 +1,26 @@
-import static client.Action.move;
-import static client.Action.placeBomb;
-
 import client.Action;
 import client.AgentClient;
 import client.EndInfo;
 import client.StartInfo;
 import client.TurnState;
+import diagnostics.MatchLogger;
+import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Random;
+import java.util.WeakHashMap;
+import strategy.MatchMemory;
+import strategy.StrategyEngine;
 
-/*
- * AgentWars Java Starter — edit setupMatch, onTurn, and onMatchEnd.
- *
- * Configure SERVER_URL, TEAM_NAME, TEAM_TOKEN, and VIEWER_PORT via environment variables.
- * Do NOT modify files inside client/.
- *
- * Available Actions (returned by onTurn):
- *
- * 1. move(direction)
- *    Moves your agent 1 tile in the given compass direction:
- *    "N", "NE", "E", "SE", "S", "SW", "W", or "NW".
- *    - Leaves a permanent trail on the tile you moved from.
- *    - Cannot move out of bounds, into obstacles, into existing trails,
- *      or onto the opponent's current tile (state.board.legalMoves(...) lists valid moves).
- *    - Stepping onto the center tile [4, 4] when state.pickup is true
- *      picks up the bomb (state.hasBomb becomes true).
- *
- * 2. placeBomb(countdown)
- *    Places a bomb on your current tile with a fuse of 2, 3, 4, or 5 turns.
- *    - Requires state.hasBomb to be true (otherwise the server rejects it).
- *    - Consumes your turn: you stay in place and do not leave a new trail.
- *    - When the countdown reaches 0, it detonates in a 3x3 blast centered on
- *      the bomb's tile, destroying trails and obstacles and eliminating any agent
- *      caught inside (hitting both agents results in a draw).
+/**
+ * AgentWars Java entry point implementing survival-first Isolation Arena play.
  */
 public class Play {
 
-    // Persistent state shared across all matches in a session.
+    // Persistent state shared across all matches in a standard AgentClient.run session.
     private static final Map<String, Object> TOURNAMENT_STATE = new LinkedHashMap<>();
-    private static final Random RNG = new Random();
+    // Per-match logger registry keyed by MatchMemory identity so MatchMemory and tournamentState remain untouched.
+    private static final Map<MatchMemory, MatchLogger> MATCH_LOGGERS =
+        Collections.synchronizedMap(new WeakHashMap<>());
 
     public static void main(String[] args) {
         AgentClient.run(Play::setupMatch, Play::onTurn, Play::onMatchEnd, TOURNAMENT_STATE);
@@ -48,46 +28,46 @@ public class Play {
 
     /**
      * Called once at the beginning of each match.
-     *
-     * @param start initial match metadata and obstacle layout
-     * @param tournamentState persistent state shared across all matches
-     * @return any per-match state object you want passed to {@code onTurn} and {@code onMatchEnd}
      */
     public static Object setupMatch(StartInfo start, Map<String, Object> tournamentState) {
-        Map<String, Object> matchState = new LinkedHashMap<>();
-        matchState.put("you", start.you);
-        matchState.put("matchId", start.matchId);
-        return matchState;
+        MatchMemory memory = new MatchMemory(start);
+        try {
+            MATCH_LOGGERS.put(memory, new MatchLogger(start));
+        } catch (Throwable ignored) {
+            // Diagnostics must never interrupt match initialization.
+        }
+        return memory;
     }
 
     /**
-     * Called on every turn. Return {@code move(direction)} or {@code placeBomb(countdown)}
-     * before {@code state.deadlineMs}.
+     * Called on every turn. Returns a safe {@code move(direction)} or {@code placeBomb(countdown)}
+     * comfortably before {@code state.deadlineMs}.
      */
     public static Action onTurn(
         TurnState state,
         Object matchState,
         Map<String, Object> tournamentState
     ) {
-        List<String> legal = state.board.legalMoves(state.pos, state.opp);
-        if (legal.isEmpty()) {
-            return move("N");
-        }
+        MatchMemory mem = (matchState instanceof MatchMemory m
+                && (state.board == null || m.size == state.board.size))
+            ? m
+            : MatchMemory.reconstructFallback(state);
 
-        /* Example bomb usage:
-        if (state.hasBomb) {
-            return placeBomb(3);
-        } */
-        if (false && state.hasBomb) {
-            return placeBomb(3);
+        Action chosen = StrategyEngine.chooseAction(state, mem);
+        MatchLogger logger = (matchState instanceof MatchMemory m) ? MATCH_LOGGERS.get(m) : null;
+        if (logger != null) {
+            try {
+                logger.safeLogTurn(state, chosen);
+            } catch (Throwable ignored) {
+                // Logging failures must never prevent returning an action.
+            }
         }
-
-        String chosen = legal.get(RNG.nextInt(legal.size()));
-        return move(chosen);
+        return chosen;
     }
 
     /**
-     * Called when a match ends. Update {@code tournamentState} to track stats across matches.
+     * Called when a match finishes. Updates {@code tournamentState} cleanly across both
+     * {@link Play#main} and {@link client.Profile}.
      */
     @SuppressWarnings("unchecked")
     public static void onMatchEnd(
@@ -95,20 +75,54 @@ public class Play {
         Object matchState,
         Map<String, Object> tournamentState
     ) {
-        Map<String, Object> ms = (Map<String, Object>) matchState;
-        String you = ms != null ? (String) ms.get("you") : null;
+        MatchMemory mem = (matchState instanceof MatchMemory m) ? m : null;
+        MatchLogger logger = (mem != null) ? MATCH_LOGGERS.remove(mem) : null;
+        if (logger != null) {
+            try {
+                logger.safeLogMatchEnd(end);
+            } catch (Throwable ignored) {
+                // Logging failures must never interrupt match end handling.
+            }
+        }
 
-        int played = (int) tournamentState.getOrDefault("played", 0) + 1;
-        int wins = (int) tournamentState.getOrDefault("wins", 0) + (end.didWin(you) ? 1 : 0);
-        int draws = (int) tournamentState.getOrDefault("draws", 0) + (end.isDraw() ? 1 : 0);
-        int losses = (int) tournamentState.getOrDefault("losses", 0)
+        if (end == null || tournamentState == null) {
+            return;
+        }
+        String you = (mem != null) ? mem.you : null;
+
+        int played = asInt(tournamentState.get("played")) + 1;
+        int wins = asInt(tournamentState.get("wins")) + (end.didWin(you) ? 1 : 0);
+        int draws = asInt(tournamentState.get("draws")) + (end.isDraw() ? 1 : 0);
+        int losses = asInt(tournamentState.get("losses"))
             + (!end.isDraw() && !end.didWin(you) ? 1 : 0);
+        int totalTurns = asInt(tournamentState.get("totalTurns")) + end.t;
 
         tournamentState.put("played", played);
         tournamentState.put("wins", wins);
         tournamentState.put("draws", draws);
         tournamentState.put("losses", losses);
+        tournamentState.put("totalTurns", totalTurns);
+        tournamentState.put("lastWinner", end.winner);
+        tournamentState.put("lastReason", end.reason);
 
-        System.out.println("[Stats] played=" + played + " W=" + wins + " D=" + draws + " L=" + losses);
+        Object reasonsObj = tournamentState.get("reasonCounts");
+        Map<String, Integer> reasonCounts;
+        if (reasonsObj instanceof Map<?, ?> existing) {
+            reasonCounts = (Map<String, Integer>) existing;
+        } else {
+            reasonCounts = new LinkedHashMap<>();
+            tournamentState.put("reasonCounts", reasonCounts);
+        }
+        String reasonKey = end.reason != null ? end.reason : "UNKNOWN";
+        reasonCounts.put(reasonKey, reasonCounts.getOrDefault(reasonKey, 0) + 1);
+
+        System.out.println(
+            "[Stats] played=" + played + " W=" + wins + " D=" + draws + " L=" + losses
+                + " reason=" + reasonKey + " t=" + end.t
+        );
+    }
+
+    private static int asInt(Object val) {
+        return (val instanceof Number n) ? n.intValue() : 0;
     }
 }
